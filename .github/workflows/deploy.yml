@@ -1,0 +1,123 @@
+name: Deploy
+
+# Three ways in:
+#  - an app repo's CI published an image  → repository_dispatch "image-published" {service, tag}
+#  - by hand                               → Run workflow (optionally with a service and tag)
+#  - a commit to the deploy files on main  → e.g. reverting a bump to roll back
+# A bump commits versions.env first, so main always says what runs on the server.
+on:
+  repository_dispatch:
+    types: [image-published]
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service to change (none = redeploy main as it is)
+        type: choice
+        options: [none, frontend, backend, agents]
+        default: none
+      tag:
+        description: Image tag, e.g. sha-abc1234 (needed unless service is none)
+        type: string
+        required: false
+  push:
+    branches: [main]
+    paths: [versions.env, compose.yaml, Caddyfile, deploy.sh]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-1
+  SITE_URL: https://clarix.yongliang.my
+
+jobs:
+  bump:
+    name: Bump versions.env
+    if: github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.service != 'none')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      # Passed through env, never pasted into the script, so a payload can't inject shell.
+      SERVICE: ${{ github.event.client_payload.service || inputs.service }}
+      TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Check the request
+        run: |
+          case "$SERVICE" in frontend|backend|agents) ;; *) echo "::error::Unknown service '$SERVICE'"; exit 1;; esac
+          [[ $TAG =~ ^sha-[0-9a-f]{7}$ ]] || { echo "::error::Tag must look like sha-abc1234, got '$TAG'"; exit 1; }
+
+      # Pushes made with GITHUB_TOKEN don't start another run, so this run deploys the bump itself. Several
+      # repos can publish at once, so rebase and retry instead of failing on a moved main.
+      - name: Commit the new tag
+        run: |
+          key="$(tr '[:lower:]' '[:upper:]' <<<"$SERVICE")_TAG"
+          git config user.name "clarix-deploy[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch --quiet origin main && git reset --quiet --hard origin/main
+            if grep -qx "${key}=${TAG}" versions.env; then echo "$key is already $TAG"; exit 0; fi
+            sed -i "s/^${key}=.*/${key}=${TAG}/" versions.env
+            grep -qx "${key}=${TAG}" versions.env || { echo "::error::No ${key} line in versions.env"; exit 1; }
+            git commit --quiet -am "deploy: ${SERVICE} ${TAG}"
+            if git push --quiet origin HEAD:main; then echo "Committed ${key}=${TAG}"; exit 0; fi
+            sleep $((attempt * 3))
+          done
+          echo "::error::Could not push the bump"; exit 1
+
+  deploy:
+    name: Deploy to EC2
+    needs: bump
+    # Runs after a bump, or straight away for a push or a plain manual run (bump skipped).
+    if: always() && (needs.bump.result == 'success' || needs.bump.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One deploy at a time. A waiting deploy may be replaced by a newer one; that's fine, because each
+    # deploys whatever main holds when it runs.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    # No `environment:` here: it would change the OIDC subject from ref:refs/heads/main, which the AWS role trusts.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run deploy.sh on the server (SSM)
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          id=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "clarix-deploy ${GITHUB_SHA::7} run ${GITHUB_RUN_ID}" \
+            --timeout-seconds 600 \
+            --parameters '{"commands":["runuser -l ubuntu -c /home/ubuntu/clarix/deploy.sh"],"executionTimeout":["900"]}' \
+            --query Command.CommandId --output text)
+          echo "SSM command $id"
+          for _ in $(seq 1 180); do
+            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) sleep 5 ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text
+          echo "Status: $status"
+          [[ $status == Success ]]
+
+      - name: Check the public site
+        run: |
+          for _ in $(seq 1 12); do
+            if curl -fsS "$SITE_URL/api/v1/health" && curl -fsS -o /dev/null "$SITE_URL/"; then echo; echo "Live"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::$SITE_URL is not answering"; exit 1

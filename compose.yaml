@@ -1,11 +1,9 @@
 # Clarix on one host: Caddy (HTTPS) in front of the frontend and backend; the agents stay private.
 # PostgreSQL is Supabase and Redis is Upstash, so nothing here keeps data except Caddy's certificates.
 #
-#   docker compose pull
-#   docker compose run --rm migrate      # before starting a new backend image
-#   docker compose up -d
-#
-# Roll back by pinning a CI tag, e.g. BACKEND_TAG=sha-5c59f8c docker compose up -d backend
+# Deploys run ./deploy.sh (by the clarix-deploy workflow over AWS SSM, or by hand). Image tags and the site
+# address come from versions.env, so a manual command needs it too:
+#   docker compose --env-file versions.env ps
 
 x-logging: &logging
   driver: json-file
@@ -22,7 +20,7 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env}
+      SITE_ADDRESS: ${SITE_ADDRESS:?use --env-file versions.env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -33,14 +31,14 @@ services:
     logging: *logging
 
   frontend:
-    image: ghcr.io/fyp-clarix/clarix-frontend:${FRONTEND_TAG:-latest}
+    image: ghcr.io/fyp-clarix/clarix-frontend:${FRONTEND_TAG:?use --env-file versions.env}
     restart: unless-stopped
     expose:
       - "3000"
     logging: *logging
 
   backend:
-    image: ghcr.io/fyp-clarix/clarix-backend:${BACKEND_TAG:-latest}
+    image: ghcr.io/fyp-clarix/clarix-backend:${BACKEND_TAG:?use --env-file versions.env}
     restart: unless-stopped
     env_file: backend.env
     environment:
@@ -53,7 +51,7 @@ services:
     logging: *logging
 
   agents:
-    image: ghcr.io/fyp-clarix/clarix-agents:${AGENTS_TAG:-latest}
+    image: ghcr.io/fyp-clarix/clarix-agents:${AGENTS_TAG:?use --env-file versions.env}
     restart: unless-stopped
     env_file: agents.env
     environment:
@@ -66,10 +64,10 @@ services:
       replicas: 1
     logging: *logging
 
-  # One-off: docker compose run --rm migrate. Only the DATABASE_URL from backend.env is used;
+  # One-off, run by deploy.sh when the backend version changes. Only the DATABASE_URL from backend.env is used;
   # point it at Supabase's session pooler or direct connection, never the transaction pooler.
   migrate:
-    image: ghcr.io/fyp-clarix/clarix-backend-migrate:${BACKEND_TAG:-latest}
+    image: ghcr.io/fyp-clarix/clarix-backend-migrate:${BACKEND_TAG:?use --env-file versions.env}
     env_file: backend.env
     profiles: ["tools"]
     restart: "no"
