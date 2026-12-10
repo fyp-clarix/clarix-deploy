@@ -1,0 +1,32 @@
+{
+	# Let's Encrypt account contact; optional but recommended.
+	# email you@example.com
+}
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Agent-only routes: the agents call the backend inside the Compose network, never through here.
+	@internal path /api/v1/internal/*
+	respond @internal 404
+
+	# API, Swagger (/api/docs), live updates and copilot replies. flush_interval -1 passes the
+	# server-sent event streams (/api/v1/live, /api/v1/public/live) and streamed replies through
+	# unbuffered; Caddy sets no read timeout by default, so the 25-second heartbeats keep them open.
+	handle /api/* {
+		reverse_proxy backend:3000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

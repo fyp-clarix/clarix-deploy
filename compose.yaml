@@ -1,0 +1,80 @@
+# Clarix on one host: Caddy (HTTPS) in front of the frontend and backend; the agents stay private.
+# PostgreSQL is Supabase and Redis is Upstash, so nothing here keeps data except Caddy's certificates.
+#
+#   docker compose pull
+#   docker compose run --rm migrate      # before starting a new backend image
+#   docker compose up -d
+#
+# Roll back by pinning a CI tag, e.g. BACKEND_TAG=sha-5c59f8c docker compose up -d backend
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+      - backend
+    logging: *logging
+
+  frontend:
+    image: ghcr.io/fyp-clarix/clarix-frontend:${FRONTEND_TAG:-latest}
+    restart: unless-stopped
+    expose:
+      - "3000"
+    logging: *logging
+
+  backend:
+    image: ghcr.io/fyp-clarix/clarix-backend:${BACKEND_TAG:-latest}
+    restart: unless-stopped
+    env_file: backend.env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      TRUST_PROXY_HOPS: "1"
+      AGENTS_URL: http://agents:8000
+    expose:
+      - "3000"
+    logging: *logging
+
+  agents:
+    image: ghcr.io/fyp-clarix/clarix-agents:${AGENTS_TAG:-latest}
+    restart: unless-stopped
+    env_file: agents.env
+    environment:
+      BACKEND_URL: http://backend:3000/api/v1
+      PORT: "8000"
+    expose:
+      - "8000"
+    # Exactly one: the background agents run in-process, so a second copy would run them twice.
+    deploy:
+      replicas: 1
+    logging: *logging
+
+  # One-off: docker compose run --rm migrate. Only the DATABASE_URL from backend.env is used;
+  # point it at Supabase's session pooler or direct connection, never the transaction pooler.
+  migrate:
+    image: ghcr.io/fyp-clarix/clarix-backend-migrate:${BACKEND_TAG:-latest}
+    env_file: backend.env
+    profiles: ["tools"]
+    restart: "no"
+    logging: *logging
+
+volumes:
+  caddy_data:
+  caddy_config:
