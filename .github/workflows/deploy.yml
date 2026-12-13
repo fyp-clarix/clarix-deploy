@@ -1,10 +1,12 @@
 name: Deploy
 
-# Three ways in:
-#  - an app repo's CI published an image  → repository_dispatch "image-published" {service, tag}
-#  - by hand                               → Run workflow (optionally with a service and tag)
-#  - a commit to the deploy files on main  → e.g. reverting a bump to roll back
-# A bump commits versions.env first, so main always says what runs on the server.
+# Deploys only by hand, so changes in several repos go out together:
+#  - an app repo's CI published an image  → repository_dispatch "image-published" {service, tag}:
+#                                            bumps versions.env only, no deploy
+#  - by hand                               → Run workflow: deploys main as it is (service none), or bumps
+#                                            one service to a tag first and then deploys
+# main says what the next deploy will run, not necessarily what runs now. To roll back, revert a bump
+# commit, then Run workflow.
 on:
   repository_dispatch:
     types: [image-published]
@@ -19,9 +21,6 @@ on:
         description: Image tag, e.g. sha-abc1234 (needed unless service is none)
         type: string
         required: false
-  push:
-    branches: [main]
-    paths: [versions.env, compose.yaml, Caddyfile, deploy.sh]
 
 permissions:
   contents: read
@@ -52,8 +51,7 @@ jobs:
           case "$SERVICE" in frontend|backend|agents) ;; *) echo "::error::Unknown service '$SERVICE'"; exit 1;; esac
           [[ $TAG =~ ^sha-[0-9a-f]{7}$ ]] || { echo "::error::Tag must look like sha-abc1234, got '$TAG'"; exit 1; }
 
-      # Pushes made with GITHUB_TOKEN don't start another run, so this run deploys the bump itself. Several
-      # repos can publish at once, so rebase and retry instead of failing on a moved main.
+      # Several repos can publish at once, so rebase and retry instead of failing on a moved main.
       - name: Commit the new tag
         run: |
           key="$(tr '[:lower:]' '[:upper:]' <<<"$SERVICE")_TAG"
@@ -73,8 +71,9 @@ jobs:
   deploy:
     name: Deploy to EC2
     needs: bump
-    # Runs after a bump, or straight away for a push or a plain manual run (bump skipped).
-    if: always() && (needs.bump.result == 'success' || needs.bump.result == 'skipped')
+    # Manual runs only: after a manual bump, or straight away for service none (bump skipped). An image
+    # published by an app repo stops at the bump.
+    if: always() && github.event_name == 'workflow_dispatch' && (needs.bump.result == 'success' || needs.bump.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # One deploy at a time. A waiting deploy may be replaced by a newer one; that's fine, because each
